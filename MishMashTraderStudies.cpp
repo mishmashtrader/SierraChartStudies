@@ -552,8 +552,11 @@ namespace mmt_MTFVWAPLevels {
 // Each bar takes its values from the bar on the source chart that contains
 // its date-time, the same matching the built-in Study Subgraph overlays use.
 //
-// The work per bar is one bar lookup and eight copies per enabled timeframe.
-// The period lookups run once per source bar and once per period.
+// Each timeframe can hide its current-period lines (VWAP and bands) and keep
+// PVAH / PVAL and the open. A timeframe with no VWAP study picked is off.
+//
+// The work per bar is one bar lookup and up to eight copies per timeframe in
+// use. The period lookups run once per source bar and once per period.
 
 // (moved to top) #include "sierrachart.h"
 
@@ -576,13 +579,19 @@ enum MTFVWAPLineEnum
 	MTFVWAP_LINES_PER_TIMEFRAME
 };
 
-// Inputs per timeframe. Input = timeframe * 2 + entry.
-enum MTFVWAPTimeframeInputEnum
-{
-	MTFVWAP_INPUT_ENABLED = 0,
-	MTFVWAP_INPUT_VWAP_STUDY,
-	MTFVWAP_INPUTS_PER_TIMEFRAME
-};
+// Input numbers. New inputs are only ever added at the end, so saved
+// settings keep loading:
+//   0 to 7    timeframe * 2:     unused (the old Enabled inputs)
+//             timeframe * 2 + 1: VWAP Study
+//   8 to 10   band numbers
+//   11 to 14  Enable Current VWAP Levels, one per timeframe
+//   15 to 19  group headings: one per timeframe, then Bands
+int MTFVWAP_VWAPStudyInput(const int TimeframeIndex) { return TimeframeIndex * 2 + 1; }
+const int MTFVWAP_BAND_1_NUMBER_INPUT = 8;
+const int MTFVWAP_BAND_2_NUMBER_INPUT = 9;
+const int MTFVWAP_PREVIOUS_BAND_NUMBER_INPUT = 10;
+const int MTFVWAP_ENABLE_CURRENT_FIRST_INPUT = 11;
+const int MTFVWAP_HEADER_FIRST_INPUT = 15;
 
 // The source bar each line reads.
 enum MTFVWAPSourceBarEnum
@@ -632,9 +641,20 @@ int MTFVWAP_FindFirstIndexAtOrAfter(SCDateTimeArrayRef DateTimes, const int Size
 }
 
 /*==========================================================================*/
-void MTFVWAP_ClearLines(SCStudyInterfaceRef sc, const int FirstSubgraphIndex, const int StartIndex)
+// A group heading: an input with a single blank choice, as in Anchored VbP.
+void MTFVWAP_SetHeader(SCInputRef Input_Header, const char* Title, int& r_DisplayOrder)
 {
-	for (int LineIndex = 0; LineIndex < MTFVWAP_LINES_PER_TIMEFRAME; ++LineIndex)
+	Input_Header.Name.Format("========== %s ==========", Title);
+	Input_Header.SetCustomInputStrings(" ");
+	Input_Header.SetCustomInputIndex(0);
+	Input_Header.DisplayOrder = r_DisplayOrder++;
+}
+
+/*==========================================================================*/
+// Zeroes lines FirstLine to EndLine - 1 of one timeframe.
+void MTFVWAP_ClearLines(SCStudyInterfaceRef sc, const int FirstSubgraphIndex, const int StartIndex, const int FirstLine, const int EndLine)
+{
+	for (int LineIndex = FirstLine; LineIndex < EndLine; ++LineIndex)
 	{
 		SCFloatArrayRef Output = sc.Subgraph[FirstSubgraphIndex + LineIndex].Data;
 		for (int BarIndex = StartIndex; BarIndex < sc.ArraySize; ++BarIndex)
@@ -643,21 +663,20 @@ void MTFVWAP_ClearLines(SCStudyInterfaceRef sc, const int FirstSubgraphIndex, co
 }
 
 /*==========================================================================*/
-// Fills one timeframe's eight lines from the VWAP study on another chart.
-// SourceSubgraphIndexes gives the VWAP subgraph for each line except the
-// open, which comes from the chart's own bars. Returns false when the study
-// or chart is not found, after clearing the lines.
+// Fills one timeframe's lines, from FirstLine on, from the VWAP study on
+// another chart. SourceSubgraphIndexes gives the VWAP subgraph for each line
+// except the open, which comes from the chart's own bars. Returns false when
+// the study or chart is not found, after clearing the lines.
 bool MTFVWAP_CopyLines
 ( SCStudyInterfaceRef sc
-, SCInputRef Input_VWAPStudy
+, const int ChartNumber
+, const int StudyID
 , const int FirstSubgraphIndex
 , const int* SourceSubgraphIndexes
+, const int FirstLine
 , const int StartIndex
 )
 {
-	const int ChartNumber = Input_VWAPStudy.GetChartNumber();
-	const int StudyID = Input_VWAPStudy.GetStudyID();
-
 	SCGraphData StudyData;
 	sc.GetStudyArraysFromChartUsingID(ChartNumber, StudyID, StudyData);
 
@@ -689,7 +708,7 @@ bool MTFVWAP_CopyLines
 
 	if (SourceSize == 0)
 	{
-		MTFVWAP_ClearLines(sc, FirstSubgraphIndex, StartIndex);
+		MTFVWAP_ClearLines(sc, FirstSubgraphIndex, StartIndex, FirstLine, MTFVWAP_LINES_PER_TIMEFRAME);
 		return false;
 	}
 
@@ -756,7 +775,7 @@ bool MTFVWAP_CopyLines
 			}
 		}
 
-		for (int LineIndex = 0; LineIndex < MTFVWAP_LINES_PER_TIMEFRAME; ++LineIndex)
+		for (int LineIndex = FirstLine; LineIndex < MTFVWAP_LINES_PER_TIMEFRAME; ++LineIndex)
 		{
 			const int ValueIndex = SourceBarIndexes[MTFVWAP_LINE_SOURCE_BAR[LineIndex]];
 			(*Outputs[LineIndex])[BarIndex] = (ValueIndex >= 0) ? (*Sources[LineIndex])[ValueIndex] : 0;
@@ -769,11 +788,9 @@ bool MTFVWAP_CopyLines
 /*==========================================================================*/
 SCSFExport scsf_MTFVWAPLevels(SCStudyInterfaceRef sc)
 {
-	const int SHARED_INPUT_FIRST_INDEX = MTFVWAP_NUMBER_OF_TIMEFRAMES * MTFVWAP_INPUTS_PER_TIMEFRAME;
-
-	SCInputRef Input_Band1Number = sc.Input[SHARED_INPUT_FIRST_INDEX];
-	SCInputRef Input_Band2Number = sc.Input[SHARED_INPUT_FIRST_INDEX + 1];
-	SCInputRef Input_PreviousBandNumber = sc.Input[SHARED_INPUT_FIRST_INDEX + 2];
+	SCInputRef Input_Band1Number = sc.Input[MTFVWAP_BAND_1_NUMBER_INPUT];
+	SCInputRef Input_Band2Number = sc.Input[MTFVWAP_BAND_2_NUMBER_INPUT];
+	SCInputRef Input_PreviousBandNumber = sc.Input[MTFVWAP_PREVIOUS_BAND_NUMBER_INPUT];
 
 	const char* TimeframeNames[MTFVWAP_NUMBER_OF_TIMEFRAMES] = { "Weekly", "Monthly", "Quarterly", "Yearly" };
 
@@ -803,15 +820,16 @@ SCSFExport scsf_MTFVWAPLevels(SCStudyInterfaceRef sc)
 		{
 			for (int LineIndex = 0; LineIndex < MTFVWAP_LINES_PER_TIMEFRAME; ++LineIndex)
 			{
-				// The opens and the Weekly VWAP and +/-1 show their history.
-				// The rest run from the last bar to the right edge.
-				const bool ShowHistory = LineIndex == MTFVWAP_LINE_OPEN
-					|| (TimeframeIndex == 0 && LineIndex <= MTFVWAP_LINE_MINUS_1);
+				// The Weekly VWAP and +/-1 (Line) and the opens (Dash) show
+				// their history, in the Alternate line style. The rest run solid
+				// from the last bar to the right edge.
+				const bool IsWeeklyCurrent = TimeframeIndex == 0 && LineIndex <= MTFVWAP_LINE_MINUS_1;
+				const bool IsOpen = LineIndex == MTFVWAP_LINE_OPEN;
 
 				SCSubgraphRef Subgraph_Line = sc.Subgraph[TimeframeIndex * MTFVWAP_LINES_PER_TIMEFRAME + LineIndex];
 				Subgraph_Line.Name.Format("%s%s", TimeframeLetters[TimeframeIndex], LineSuffixes[LineIndex]);
-				Subgraph_Line.DrawStyle = ShowHistory ? DRAWSTYLE_DASH : DRAWSTYLE_LINE_AT_LAST_BAR_TO_EDGE;
-				Subgraph_Line.LineStyle = LINESTYLE_SOLID;
+				Subgraph_Line.DrawStyle = IsWeeklyCurrent ? DRAWSTYLE_LINE : (IsOpen ? DRAWSTYLE_DASH : DRAWSTYLE_LINE_AT_LAST_BAR_TO_EDGE);
+				Subgraph_Line.LineStyle = (IsWeeklyCurrent || IsOpen) ? LINESTYLE_ALTERNATE : LINESTYLE_SOLID;
 				Subgraph_Line.LineWidth = 1;
 				Subgraph_Line.PrimaryColor = TimeframeColors[TimeframeIndex];
 				Subgraph_Line.DrawZeros = false;
@@ -823,18 +841,20 @@ SCSFExport scsf_MTFVWAPLevels(SCStudyInterfaceRef sc)
 
 		for (int TimeframeIndex = 0; TimeframeIndex < MTFVWAP_NUMBER_OF_TIMEFRAMES; ++TimeframeIndex)
 		{
-			const int FirstInputIndex = TimeframeIndex * MTFVWAP_INPUTS_PER_TIMEFRAME;
+			MTFVWAP_SetHeader(sc.Input[MTFVWAP_HEADER_FIRST_INPUT + TimeframeIndex], TimeframeNames[TimeframeIndex], DisplayOrder);
 
-			SCInputRef Input_Enabled = sc.Input[FirstInputIndex + MTFVWAP_INPUT_ENABLED];
-			Input_Enabled.Name.Format("%s: Enabled", TimeframeNames[TimeframeIndex]);
-			Input_Enabled.SetYesNo(1);
-			Input_Enabled.DisplayOrder = DisplayOrder++;
+			SCInputRef Input_EnableCurrent = sc.Input[MTFVWAP_ENABLE_CURRENT_FIRST_INPUT + TimeframeIndex];
+			Input_EnableCurrent.Name = "Enable Current VWAP Levels";
+			Input_EnableCurrent.SetYesNo(1);
+			Input_EnableCurrent.DisplayOrder = DisplayOrder++;
 
-			SCInputRef Input_VWAPStudy = sc.Input[FirstInputIndex + MTFVWAP_INPUT_VWAP_STUDY];
-			Input_VWAPStudy.Name.Format("%s: VWAP Study (Chart / Study)", TimeframeNames[TimeframeIndex]);
+			SCInputRef Input_VWAPStudy = sc.Input[MTFVWAP_VWAPStudyInput(TimeframeIndex)];
+			Input_VWAPStudy.Name = "VWAP Study (Chart / Study)";
 			Input_VWAPStudy.SetChartStudyValues(0, 0);  // nothing selected
 			Input_VWAPStudy.DisplayOrder = DisplayOrder++;
 		}
+
+		MTFVWAP_SetHeader(sc.Input[MTFVWAP_HEADER_FIRST_INPUT + MTFVWAP_NUMBER_OF_TIMEFRAMES], "Bands", DisplayOrder);
 
 		// With VWAP Variance bands at 0.5 / 1.0 / 1.5 / 2.0, one standard
 		// deviation is band 2 and two are band 4.
@@ -873,31 +893,40 @@ SCSFExport scsf_MTFVWAPLevels(SCStudyInterfaceRef sc)
 
 	for (int TimeframeIndex = 0; TimeframeIndex < MTFVWAP_NUMBER_OF_TIMEFRAMES; ++TimeframeIndex)
 	{
-		const int FirstInputIndex = TimeframeIndex * MTFVWAP_INPUTS_PER_TIMEFRAME;
 		const int FirstSubgraphIndex = TimeframeIndex * MTFVWAP_LINES_PER_TIMEFRAME;
 
-		SCInputRef Input_VWAPStudy = sc.Input[FirstInputIndex + MTFVWAP_INPUT_VWAP_STUDY];
+		SCInputRef Input_VWAPStudy = sc.Input[MTFVWAP_VWAPStudyInput(TimeframeIndex)];
+		const int ChartNumber = Input_VWAPStudy.GetChartNumber();
+		const int StudyID = Input_VWAPStudy.GetStudyID();
 
-		// A timeframe that is off, or has no chart and study picked yet,
-		// never touches another chart. Its lines are cleared once on a full
-		// recalculation (changing an input causes one), and new bars start at
-		// zero, so live updates skip it entirely.
-		if (!sc.Input[FirstInputIndex + MTFVWAP_INPUT_ENABLED].GetYesNo()
-			|| Input_VWAPStudy.GetChartNumber() <= 0
-			|| Input_VWAPStudy.GetStudyID() <= 0)
+		// A timeframe with no chart and study picked never touches another
+		// chart. Its lines are cleared once on a full recalculation (changing
+		// an input causes one), and new bars start at zero, so live updates
+		// skip it entirely.
+		if (ChartNumber <= 0 || StudyID <= 0)
 		{
 			if (sc.IsFullRecalculation)
-				MTFVWAP_ClearLines(sc, FirstSubgraphIndex, 0);
+				MTFVWAP_ClearLines(sc, FirstSubgraphIndex, 0, 0, MTFVWAP_LINES_PER_TIMEFRAME);
 
 			continue;
 		}
 
-		if (!MTFVWAP_CopyLines(sc, Input_VWAPStudy, FirstSubgraphIndex, SourceSubgraphIndexes, sc.UpdateStartIndex)
+		// Hidden current-period lines (VWAP and bands) are cleared once, the
+		// same way, and never copied.
+		int FirstLine = MTFVWAP_LINE_VWAP;
+		if (!sc.Input[MTFVWAP_ENABLE_CURRENT_FIRST_INPUT + TimeframeIndex].GetYesNo())
+		{
+			FirstLine = MTFVWAP_LINE_PVAH;
+			if (sc.IsFullRecalculation)
+				MTFVWAP_ClearLines(sc, FirstSubgraphIndex, 0, MTFVWAP_LINE_VWAP, FirstLine);
+		}
+
+		if (!MTFVWAP_CopyLines(sc, ChartNumber, StudyID, FirstSubgraphIndex, SourceSubgraphIndexes, FirstLine, sc.UpdateStartIndex)
 			&& sc.IsFullRecalculation)
 		{
 			SCString Message;
-			Message.Format("MTF VWAP Levels: %s VWAP study not found on chart #%d. Check the %s input, and that the chart is open in this chartbook.",
-				TimeframeNames[TimeframeIndex], Input_VWAPStudy.GetChartNumber(), TimeframeNames[TimeframeIndex]);
+			Message.Format("MTF VWAP Levels: %s VWAP study not found on chart #%d. Check VWAP Study under %s, and that the chart is open in this chartbook.",
+				TimeframeNames[TimeframeIndex], ChartNumber, TimeframeNames[TimeframeIndex]);
 			sc.AddMessageToLog(Message, 0);
 		}
 	}
