@@ -14,6 +14,7 @@ SCDLLName("MishMashTrader Studies: Risk Entry")
 	Driven by hotkeys (set in the inputs, Ctrl+Shift by default). Sierra sends key
 	presses only to the chart that has focus, so the study can be on any number of
 	charts and only the chart you are on acts.
+	The hotkeys are off while the study is hidden.
 	Change Direction toggles between Long (the default) and Short. Execute submits
 	a market order for the selected side, sized so that
 	a stop just beyond the most recent swing low (long) or swing high (short)
@@ -342,6 +343,10 @@ void RiskEntry_DrawStatusText(SCStudyInterfaceRef sc, const SCString& Text)
 
 	int& r_TextLineNumber = sc.GetPersistentInt(PI_STATUS_TEXT_LINE);
 	SCString& r_LastText = sc.GetPersistentSCString(PS_LAST_STATUS_TEXT);
+
+	// Drawn again if it was deleted from the chart.
+	if (r_TextLineNumber != 0 && sc.ChartDrawingExists(sc.ChartNumber, r_TextLineNumber) == 0)
+		r_TextLineNumber = 0;
 
 	if (r_TextLineNumber != 0 && !sc.IsFullRecalculation && r_LastText == Text)
 		return;
@@ -1209,7 +1214,26 @@ SCSFExport scsf_RiskEntry(SCStudyInterfaceRef sc)
 
 	const int KeyCode = sc.KeyboardKeyEventCode;
 
-	if (KeyCode != 0 && !sc.IsFullRecalculation && RiskEntry_ModifierMatches(sc, Input_HotkeyModifier.GetIndex()))
+	const bool IsHotkey = KeyCode != 0 && !sc.IsFullRecalculation && RiskEntry_ModifierMatches(sc, Input_HotkeyModifier.GetIndex())
+		&& (KeyCode == RiskEntry_KeyCode(Input_KeyToggle.GetIndex())
+			|| KeyCode == RiskEntry_KeyCode(Input_KeyExecute.GetIndex())
+			|| KeyCode == RiskEntry_KeyCode(Input_KeyHalfSize.GetIndex())
+			|| KeyCode == RiskEntry_KeyCode(Input_KeyAdd.GetIndex())
+			|| KeyCode == RiskEntry_KeyCode(Input_KeyReset.GetIndex()));
+
+	// Hiding the study turns its hotkeys off. A press says so in the Message Log,
+	// once a second at most, so a held key doesn't fill it.
+	if (IsHotkey && sc.HideStudy)
+	{
+		double& r_LastIgnoredLogTime = sc.GetPersistentDouble(PD_LAST_IGNORED_LOG_TIME);
+		const double Now = sc.CurrentSystemDateTimeMS.GetAsDouble();
+		if (Now - r_LastIgnoredLogTime >= 1.0 / SECONDS_PER_DAY)
+		{
+			sc.AddMessageToLog("Risk Entry: hotkey ignored, the study is hidden. Show it to use the hotkeys.", 0);
+			r_LastIgnoredLogTime = Now;
+		}
+	}
+	else if (IsHotkey)
 	{
 		if (KeyCode == RiskEntry_KeyCode(Input_KeyToggle.GetIndex()))
 		{
